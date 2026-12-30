@@ -114,8 +114,15 @@ inline void sp_matmul_topn(
     std::vector<idxT>& C_indptr,
     std::vector<idxT>& C_indices
 ) {
-    std::vector<idxT> next(ncols, -1);
-    std::vector<eT> sums(ncols, 0);
+    // seen[k] marks column k as touched in the current row and is reset while
+    // draining `touched`, so `sums` and `touched` never need clearing and are
+    // left uninitialised; only the pages that are actually used get committed.
+    // A byte flag keeps the per-column state at a quarter of an int32 index;
+    // `bool` rather than `char` because char stores may alias any object,
+    // which forces reloads of shared variables inside OpenMP regions.
+    std::unique_ptr<bool[]> seen(new bool[ncols]());
+    std::unique_ptr<eT[]> sums(new eT[ncols]);
+    std::unique_ptr<idxT[]> touched(new idxT[ncols]);
 
     auto max_heap = MaxHeap<eT, idxT>(top_n, threshold);
     idxT nnz = 0;
@@ -123,7 +130,6 @@ inline void sp_matmul_topn(
     C_indptr[0] = 0;
 
     for (idxT i = 0; i < nrows; i++) {
-        idxT head = -2;
         idxT length = 0;
         eT min = max_heap.reset();
 
@@ -140,33 +146,27 @@ inline void sp_matmul_topn(
             for (idxT B_ridx = B_ridx_start; B_ridx < B_ridx_end; B_ridx++) {
                 idxT k = B_indices[B_ridx];  // kth column of B in row j
 
+                if (!seen[k]) {
+                    seen[k] = true;
+                    sums[k] = 0;
+                    touched[length++] = k;
+                }
+
                 // multiply with value of B in (j,k) and accumulate to the
                 // result for kth column of row i
                 sums[k] += v * B_data[B_ridx];
-
-                if (next[k] == -1) {
-                    // keep a linked list, every element points to the next
-                    // column index
-                    next[k] = head;
-                    head = k;
-                    length++;
-                }
             }
         }
 
-        for (idxT jj = 0; jj < length; jj++) {
-            // length = number of columns set (may include 0s)
-            if (sums[head] > min && sums[head] != 0) {
-                min = max_heap.push_pop(head, sums[head]);
+        // length = number of columns set (may include 0s)
+        // Reverse touch order keeps the heap's tie-breaking unchanged.
+        for (idxT jj = length - 1; jj >= 0; jj--) {
+            idxT k = touched[jj];
+            seen[k] = false;
+            eT val = sums[k];
+            if (val > min && val != 0) {
+                min = max_heap.push_pop(k, val);
             }
-
-            idxT temp = head;
-            // iterate over columns
-            head = next[head];
-
-            // clear arrays
-            next[temp] = -1;
-            sums[temp] = 0;
         }
 
         if constexpr (insertion_sort) {
@@ -312,14 +312,15 @@ inline std::tuple<size_t, eT*, idxT*, idxT*> sp_matmul_topn_mt(
                indices,                     \
                row_nset)
     {
-        std::vector<idxT> next(ncols, -1);
-        std::vector<eT> sums(ncols, 0);
+        // See sp_matmul_topn for the flagged accumulator scheme.
+        std::unique_ptr<bool[]> seen(new bool[ncols]());
+        std::unique_ptr<eT[]> sums(new eT[ncols]);
+        std::unique_ptr<idxT[]> touched(new idxT[ncols]);
 
         auto max_heap = MaxHeap<eT, idxT>(top_n, threshold);
 
 #pragma omp for
         for (idxT i = 0; i < nrows; i++) {
-            idxT head = -2;
             idxT length = 0;
 
             idxT offset = i * top_n;
@@ -342,33 +343,27 @@ inline std::tuple<size_t, eT*, idxT*, idxT*> sp_matmul_topn_mt(
                      B_ridx++) {
                     idxT k = B_indices[B_ridx];  // kth column of B in row j
 
+                    if (!seen[k]) {
+                        seen[k] = true;
+                        sums[k] = 0;
+                        touched[length++] = k;
+                    }
+
                     // multiply with value of B in (j,k) and accumulate to the
                     // result for kth column of row i
                     sums[k] += v * B_data[B_ridx];
-
-                    if (next[k] == -1) {
-                        // keep a linked list, every element points to the next
-                        // column index
-                        next[k] = head;
-                        head = k;
-                        length++;
-                    }
                 }
             }
 
-            for (idxT jj = 0; jj < length; jj++) {
-                // length = number of columns set (may include 0s)
-                if (sums[head] > min && sums[head] != 0) {
-                    min = max_heap.push_pop(head, sums[head]);
+            // length = number of columns set (may include 0s)
+            // Reverse touch order keeps the heap's tie-breaking unchanged.
+            for (idxT jj = length - 1; jj >= 0; jj--) {
+                idxT k = touched[jj];
+                seen[k] = false;
+                eT val = sums[k];
+                if (val > min && val != 0) {
+                    min = max_heap.push_pop(k, val);
                 }
-
-                idxT temp = head;
-                // iterate over columns
-                head = next[head];
-
-                // clear arrays
-                next[temp] = -1;
-                sums[temp] = 0;
             }
 
             if constexpr (insertion_sort) {

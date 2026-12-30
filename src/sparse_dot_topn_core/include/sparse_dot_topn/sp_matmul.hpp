@@ -16,6 +16,7 @@
  */
 #pragma once
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include <sparse_dot_topn/common.hpp>
@@ -98,14 +99,20 @@ void sp_matmul(
     idxT* __restrict C_indptr,
     idxT* __restrict C_indices
 ) {
-    std::vector<idxT> next(ncols, -1);
-    std::vector<eT> sums(ncols, 0);
+    // seen[k] marks column k as touched in the current row and is reset while
+    // draining `touched`, so `sums` and `touched` never need clearing and are
+    // left uninitialised; only the pages that are actually used get committed.
+    // A byte flag keeps the per-column state at a quarter of an int32 index;
+    // `bool` rather than `char` because char stores may alias any object,
+    // which forces reloads of shared variables inside OpenMP regions.
+    std::unique_ptr<bool[]> seen(new bool[ncols]());
+    std::unique_ptr<eT[]> sums(new eT[ncols]);
+    std::unique_ptr<idxT[]> touched(new idxT[ncols]);
 
     idxT nnz = 0;
     C_indptr[0] = 0;
 
     for (idxT i = 0; i < nrows; i++) {
-        idxT head = -2;
         idxT length = 0;
 
         idxT jj_start = A_indptr[i];
@@ -119,28 +126,26 @@ void sp_matmul(
             for (idxT kk = kk_start; kk < kk_end; kk++) {
                 idxT k = B_indices[kk];
 
-                sums[k] += v * B_data[kk];
-
-                if (next[k] == -1) {
-                    next[k] = head;
-                    head = k;
-                    length++;
+                if (!seen[k]) {
+                    seen[k] = true;
+                    sums[k] = 0;
+                    touched[length++] = k;
                 }
+
+                sums[k] += v * B_data[kk];
             }
         }
 
-        for (idxT jj = 0; jj < length; jj++) {
-            if (sums[head] != 0) {
-                C_indices[nnz] = head;
-                C_data[nnz] = sums[head];
+        // Reverse touch order keeps the output column order unchanged.
+        for (idxT jj = length - 1; jj >= 0; jj--) {
+            idxT k = touched[jj];
+            seen[k] = false;
+            eT val = sums[k];
+            if (val != 0) {
+                C_indices[nnz] = k;
+                C_data[nnz] = val;
                 nnz++;
             }
-
-            idxT temp = head;
-            head = next[head];
-
-            next[temp] = -1;  // clear arrays
-            sums[temp] = 0;
         }
         C_indptr[i + 1] = nnz;
     }
@@ -248,13 +253,14 @@ void sp_matmul_mt(
                row_counts,                                \
                emitted)
     {
-        std::vector<idxT> next(ncols, -1);
-        std::vector<eT> sums(ncols, 0);
+        // See sp_matmul for the flagged accumulator scheme.
+        std::unique_ptr<bool[]> seen(new bool[ncols]());
+        std::unique_ptr<eT[]> sums(new eT[ncols]);
+        std::unique_ptr<idxT[]> touched(new idxT[ncols]);
 
 #pragma omp for reduction(+ : emitted)
         for (idxT i = 0; i < nrows; i++) {
             idxT nnz = 0;
-            idxT head = -2;
             idxT length = 0;
             idxT* local_C_indices = C_indices + C_indptr[i];
             eT* local_C_data = C_data + C_indptr[i];
@@ -270,28 +276,26 @@ void sp_matmul_mt(
                 for (idxT kk = kk_start; kk < kk_end; kk++) {
                     idxT k = B_indices[kk];
 
-                    sums[k] += v * B_data[kk];
-
-                    if (next[k] == -1) {
-                        next[k] = head;
-                        head = k;
-                        length++;
+                    if (!seen[k]) {
+                        seen[k] = true;
+                        sums[k] = 0;
+                        touched[length++] = k;
                     }
+
+                    sums[k] += v * B_data[kk];
                 }
             }
 
-            for (idxT jj = 0; jj < length; jj++) {
-                if (sums[head] != 0) {
-                    local_C_indices[nnz] = head;
-                    local_C_data[nnz] = sums[head];
+            // Reverse touch order keeps the output column order unchanged.
+            for (idxT jj = length - 1; jj >= 0; jj--) {
+                idxT k = touched[jj];
+                seen[k] = false;
+                eT val = sums[k];
+                if (val != 0) {
+                    local_C_indices[nnz] = k;
+                    local_C_data[nnz] = val;
                     nnz++;
                 }
-
-                idxT temp = head;
-                head = next[head];
-
-                next[temp] = -1;  // clear arrays
-                sums[temp] = 0;
             }
             row_counts[i] = nnz;
             emitted += nnz;
